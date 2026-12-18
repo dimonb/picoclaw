@@ -68,6 +68,10 @@ type CronPayload struct {
 	// the agent turn, so there is nothing to suppress. Empty means the
 	// configured default.
 	Notify string `json:"notify,omitempty"`
+	// Deliver is "agent" (the message is an instruction for an agent turn) or
+	// "direct" (the message is posted to the chat verbatim, without a turn).
+	// Empty means "agent".
+	Deliver string `json:"deliver,omitempty"`
 	// Origin holds the rest of the scheduling turn's inbound context.
 	Origin *CronOrigin `json:"origin,omitempty"`
 }
