@@ -12,6 +12,11 @@ PicoClaw currently uses three schedule forms in the cron tool:
 - `every_seconds`: recurring interval, in seconds.
 - `cron_expr`: recurring cron expression such as `0 9 * * *`.
 
+`tz` sets the IANA timezone a `cron_expr` is evaluated in, for example
+`Asia/Jerusalem`; daylight saving is handled. Without it the server's local time
+is used. A `CRON_TZ=` prefix inside the expression is not supported. Invalid
+expressions and unknown timezones are rejected when the job is saved.
+
 The CLI command `picoclaw cron add` currently supports recurring jobs only:
 
 - `--every <seconds>`
@@ -58,8 +63,10 @@ Example tool calls:
 {"action":"update","job_id":"79095b2f5685a0f2","cron_expr":"30 10 * * *"}
 ```
 
-`update` accepts `name`, `message`, `command`, `session`, `notify`, and exactly
-one schedule field (`at_seconds`, `every_seconds`, or `cron_expr`).
+`update` accepts `name`, `message`, `command`, `session`, `notify`, `deliver`,
+`tz`, and at most one schedule field (`at_seconds`, `every_seconds`, or
+`cron_expr`). A new `cron_expr` keeps the saved timezone unless `tz` is given;
+`tz` alone changes only the timezone of a `cron_expr` job.
 Omit `command` to preserve it, set `command` to a non-empty string to replace
 it, or set `command` to `""` to clear it. Command updates require the same
 channel allowlist and confirmation gates as command creation.
@@ -110,6 +117,21 @@ Jobs are stored with a message payload and execute in two modes:
 
 The saved message is injected into the session as a cron trigger. Use this for
 scheduled work that may need reasoning, tools, or a generated reply.
+
+### `deliver: direct`
+
+A message job with `deliver: "direct"` posts the saved `message` to the chat
+verbatim. There is no agent turn, so it costs no tokens and adds nothing to the
+conversation, and the agent does not see that it was sent. Use it for reminders
+with a fixed text:
+
+```json
+{"action":"add","message":"Time for practice 😊","cron_expr":"0 9,12,16 * * *","tz":"Asia/Jerusalem","deliver":"direct"}
+```
+
+It cannot be combined with `command`. If the channel reports an error or does not
+confirm within 10 seconds, the job's `lastStatus` is `error`; the message is not
+sent again. The default, `deliver: "agent"`, is the behavior described above.
 
 ### `command`
 

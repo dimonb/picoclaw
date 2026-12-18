@@ -41,6 +41,19 @@ const cronRawCommandOutputLimit = 10000
 // isolated mode.
 const cronIsolatedSessionPrefix = "agent:cron-"
 
+// cronPublishTimeout bounds how long a firing waits for the channel to confirm
+// a message posted straight to the chat.
+const cronPublishTimeout = 10 * time.Second
+
+// Values of CronPayload.Deliver.
+const (
+	// cronDeliverAgent hands the message to the agent as an instruction.
+	cronDeliverAgent = "agent"
+	// cronDeliverDirect posts the message to the chat verbatim: no agent turn,
+	// no tokens, nothing added to the conversation.
+	cronDeliverDirect = "direct"
+)
+
 // CronTool provides scheduling capabilities for the agent
 type CronTool struct {
 	cronService           *cron.CronService
@@ -144,7 +157,8 @@ func (t *CronTool) Description() string {
 IMPORTANT: When user asks to be reminded or scheduled, you MUST call this tool. 
 Use 'at_seconds' for one-time reminders (e.g., 'remind me in 10 minutes' → at_seconds=600). 
 Use 'every_seconds' ONLY for recurring tasks (e.g., 'every 2 hours' → every_seconds=7200). 
-Use 'cron_expr' for complex recurring schedules. 
+Use 'cron_expr' for complex recurring schedules, with 'tz' for wall-clock times in the user's timezone. 
+Use deliver='direct' for plain reminders whose text is already final: it is posted as is, without waking you. 
 Use 'command' to execute shell commands directly.
 A firing is injected back into this conversation, so scheduled work continues with the context it was created in.`
 }
@@ -198,7 +212,11 @@ func (t *CronTool) Parameters() map[string]any {
 			},
 			"cron_expr": map[string]any{
 				"type":        "string",
-				"description": "On update, empty string leaves the schedule unchanged. Cron expression for complex recurring schedules (e.g., '0 9 * * *' for daily at 9am). Use this for complex recurring schedules.",
+				"description": "On update, empty string leaves the schedule unchanged. Cron expression for complex recurring schedules (e.g., '0 9 * * *' for daily at 9am). Use this for complex recurring schedules. Evaluated in 'tz'; do not shift hours to UTC and do not use a CRON_TZ= prefix.",
+			},
+			"tz": map[string]any{
+				"type":        "string",
+				"description": "IANA timezone for cron_expr (e.g., 'Asia/Jerusalem'), daylight saving included. Empty means the server's local time on add and keeps the saved timezone on update. Can be updated on its own for a cron_expr job. Ignored for at_seconds/every_seconds.",
 			},
 			"job_id": map[string]any{
 				"type":        "string",
@@ -213,6 +231,11 @@ func (t *CronTool) Parameters() map[string]any {
 				"type":        "string",
 				"enum":        []string{"", "origin", "isolated"},
 				"description": "On update, empty string leaves session mode unchanged. Where the firing runs. 'origin' (default) injects it into this conversation so you keep the context that scheduled it. 'isolated' runs each firing in a fresh empty session — only for noisy standalone monitors.",
+			},
+			"deliver": map[string]any{
+				"type":        "string",
+				"enum":        []string{"", cronDeliverAgent, cronDeliverDirect},
+				"description": "On update, empty string leaves it unchanged. What a firing does with 'message'. 'agent' (default): it is an instruction that starts your turn. 'direct': it is the final text, posted to this chat verbatim at no cost; you are not woken and do not see it. Use 'direct' for fixed-text reminders. Not for jobs with 'command'.",
 			},
 		},
 		"required": []string{"action"},
@@ -286,9 +309,19 @@ func (t *CronTool) addJob(ctx context.Context, args map[string]any) *ToolResult 
 			EveryMS: &everyMS,
 		}
 	} else if hasCron {
+		tz, tzErr := cronTZArg(args)
+		if tzErr != nil {
+			return tzErr
+		}
+		// An expression gronx cannot parse would be stored without a next run
+		// and never fire, while the model reports the reminder as set.
+		if !gronx.New().IsValid(cronExpr) {
+			return ErrorResult(cronExprInvalidMessage)
+		}
 		schedule = cron.CronSchedule{
 			Kind: "cron",
 			Expr: cronExpr,
+			TZ:   tz,
 		}
 	} else {
 		return ErrorResult("one of at_seconds, every_seconds, or cron_expr is required")
@@ -331,6 +364,14 @@ func (t *CronTool) addJob(ctx context.Context, args map[string]any) *ToolResult 
 		return ErrorResult("clear_effort is only valid for update")
 	}
 
+	deliver, errResult := cronDeliverArg(args)
+	if errResult != nil {
+		return errResult
+	}
+	if deliver == cronDeliverDirect && command != "" {
+		return ErrorResult(cronDirectCommandMessage)
+	}
+
 	// Truncate message for job name (max 30 chars)
 	messagePreview := utils.Truncate(message, 30)
 
@@ -351,6 +392,7 @@ func (t *CronTool) addJob(ctx context.Context, args map[string]any) *ToolResult 
 			AgentID:     ToolAgentID(ctx),
 			SessionMode: sessionMode,
 			Notify:      notifyMode,
+			Deliver:     deliver,
 			Origin:      cronOriginFromContext(ctx),
 		},
 	})
@@ -410,6 +452,43 @@ func cronNotifyArg(args map[string]any) (string, *ToolResult) {
 	default:
 		return "", ErrorResult("notify must be 'output' or 'always'")
 	}
+}
+
+const (
+	cronExprInvalidMessage   = "cron_expr must be a valid cron expression"
+	cronDirectCommandMessage = "deliver='direct' posts a fixed message and cannot be combined with command"
+)
+
+// cronDeliverArg reads the optional per-job delivery mode.
+func cronDeliverArg(args map[string]any) (string, *ToolResult) {
+	value, _, errResult := optionalString(args, "deliver")
+	if errResult != nil {
+		return "", errResult
+	}
+	mode := strings.ToLower(strings.TrimSpace(value))
+	switch mode {
+	case "", cronDeliverAgent, cronDeliverDirect:
+		return mode, nil
+	default:
+		return "", ErrorResult("deliver must be 'agent' or 'direct'")
+	}
+}
+
+// cronTZArg reads the optional timezone. An unknown name is refused here: the
+// scheduler can only log it, and the job would silently never run.
+func cronTZArg(args map[string]any) (string, *ToolResult) {
+	value, _, errResult := optionalString(args, "tz")
+	if errResult != nil {
+		return "", errResult
+	}
+	tz := strings.TrimSpace(value)
+	if tz == "" {
+		return "", nil
+	}
+	if _, err := time.LoadLocation(tz); err != nil {
+		return "", ErrorResult(fmt.Sprintf("tz must be an IANA timezone such as 'Asia/Jerusalem': %v", err))
+	}
+	return tz, nil
 }
 
 // cronOriginFromContext snapshots the scheduling turn's inbound context so the
@@ -528,6 +607,24 @@ func (t *CronTool) updateJob(ctx context.Context, args map[string]any) *ToolResu
 	if errResult != nil {
 		return errResult
 	}
+	tz, errResult := cronTZArg(args)
+	if errResult != nil {
+		return errResult
+	}
+	switch {
+	case hasSchedule && schedule.Kind == "cron":
+		// Changing the hours must not silently move the job to server time.
+		schedule.TZ = job.Schedule.TZ
+		if tz != "" {
+			schedule.TZ = tz
+		}
+	case !hasSchedule && tz != "":
+		if job.Schedule.Kind != "cron" {
+			return ErrorResult("tz applies only to cron_expr jobs")
+		}
+		schedule, hasSchedule = job.Schedule, true
+		schedule.TZ = tz
+	}
 	if hasSchedule {
 		job.Schedule = schedule
 		job.DeleteAfterRun = schedule.Kind == "at"
@@ -577,6 +674,18 @@ func (t *CronTool) updateJob(ctx context.Context, args map[string]any) *ToolResu
 			job.Payload.Notify = notifyMode
 			patches++
 		}
+	}
+
+	deliver, deliverErr := cronDeliverArg(args)
+	if deliverErr != nil {
+		return deliverErr
+	}
+	if deliver != "" {
+		job.Payload.Deliver = deliver
+		patches++
+	}
+	if job.Payload.Deliver == cronDeliverDirect && job.Payload.Command != "" {
+		return ErrorResult(cronDirectCommandMessage)
 	}
 
 	level, clearEffort, effortErr := cronEffortArgs(args)
@@ -704,7 +813,7 @@ func schedulePatch(args map[string]any) (cron.CronSchedule, bool, *ToolResult) {
 		}
 		if expr != "" {
 			if !gronx.New().IsValid(expr) {
-				return cron.CronSchedule{}, false, ErrorResult("cron_expr must be a valid cron expression")
+				return cron.CronSchedule{}, false, ErrorResult(cronExprInvalidMessage)
 			}
 			schedule = cron.CronSchedule{Kind: "cron", Expr: expr}
 			patches++
@@ -864,6 +973,13 @@ func (t *CronTool) ExecuteJob(ctx context.Context, job *cron.CronJob) (string, e
 		return t.executeCommandJob(ctx, job, channel, chatID)
 	}
 
+	if job.Payload.Deliver == cronDeliverDirect {
+		if err := t.publishToChat(ctx, job, channel, chatID, job.Payload.Message); err != nil {
+			return "", fmt.Errorf("cron job %s: %w", job.ID, err)
+		}
+		return "ok", nil
+	}
+
 	return t.dispatchTrigger(ctx, job, channel, chatID, cronTriggerPrompt(job))
 }
 
@@ -876,7 +992,8 @@ func (t *CronTool) executeCommandJob(
 	channel, chatID string,
 ) (string, error) {
 	if !t.execEnabled || t.execTool == nil {
-		t.publishToChat(ctx, channel, chatID, "Error executing scheduled command: command execution is disabled")
+		_ = t.publishToChat(ctx, job, channel, chatID,
+			"Error executing scheduled command: command execution is disabled")
 		return "ok", nil
 	}
 
@@ -909,7 +1026,7 @@ func (t *CronTool) executeCommandJob(
 		} else {
 			output = fmt.Sprintf("Scheduled command '%s' executed:\n%s", job.Payload.Command, commandOutput)
 		}
-		t.publishToChat(ctx, channel, chatID, output)
+		_ = t.publishToChat(ctx, job, channel, chatID, output)
 		return "ok", nil
 	}
 
@@ -1068,30 +1185,49 @@ func cronTriggerHeader(job *cron.CronJob) string {
 }
 
 // publishToChat delivers text straight to the chat, bypassing the agent. Used
-// for cron failures the agent cannot be asked about and for raw command output.
-func (t *CronTool) publishToChat(ctx context.Context, channel, chatID, content string) {
+// for direct reminders, for cron failures the agent cannot be asked about and
+// for raw command output. The error covers unconfirmed deliveries too, so it
+// must not be taken as a reason to send again.
+func (t *CronTool) publishToChat(
+	ctx context.Context, job *cron.CronJob, channel, chatID, content string,
+) error {
 	if t.msgBus == nil {
-		return
+		return fmt.Errorf("message bus is unavailable")
 	}
 
-	pubCtx, pubCancel := context.WithTimeout(ctx, 10*time.Second)
+	pubCtx, pubCancel := context.WithTimeout(ctx, cronPublishTimeout)
 	defer pubCancel()
 
-	feedback := make(chan bus.DeliveryResult, 1)
-	_ = t.msgBus.PublishOutbound(pubCtx, bus.OutboundMessage{
-		Context:  bus.NewOutboundContext(channel, chatID, ""),
-		Content:  content,
-		Feedback: feedback,
-	})
-
-	select {
-	case res := <-feedback:
-		if res.Err != nil {
-			logger.WarnCF("cron", "Scheduled job delivery failed", map[string]any{"error": res.Err.Error()})
-		}
-	case <-pubCtx.Done():
-		logger.WarnCF("cron", "Scheduled job delivery timeout", map[string]any{})
+	outboundCtx := bus.NewOutboundContext(channel, chatID, "")
+	if origin := job.Payload.Origin; origin != nil {
+		outboundCtx.Account = origin.Account
+		outboundCtx.TopicID = origin.TopicID
 	}
+
+	feedback := make(chan bus.DeliveryResult, 1)
+	err := t.msgBus.PublishOutbound(pubCtx, bus.OutboundMessage{
+		Context:    outboundCtx,
+		AgentID:    job.Payload.AgentID,
+		SessionKey: job.Payload.SessionKey,
+		Content:    content,
+		Feedback:   feedback,
+	})
+	if err == nil {
+		select {
+		case res := <-feedback:
+			err = res.Err
+		case <-pubCtx.Done():
+			err = fmt.Errorf("delivery not confirmed: %w", pubCtx.Err())
+		}
+	}
+	if err != nil {
+		logger.WarnCF("cron", "Scheduled job delivery failed", map[string]any{
+			"job_id": job.ID,
+			"error":  err.Error(),
+		})
+		return fmt.Errorf("scheduled message delivery: %w", err)
+	}
+	return nil
 }
 
 func cronEffortArgs(args map[string]any) (string, bool, *ToolResult) {
