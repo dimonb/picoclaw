@@ -1155,7 +1155,11 @@ func (p *CodexWSProvider) chatStream(
 	if respID != "" {
 		response := parseWSResponse(outputItems, usage)
 		if response.Content != "" || len(response.ToolCalls) > 0 {
-			sess.previousAssistant = buildWSInput([]Message{{Role: "assistant", Content: response.Content, ToolCalls: response.ToolCalls}})
+			sess.previousAssistant = buildWSInput([]Message{{
+				Role:      "assistant",
+				Content:   response.Content,
+				ToolCalls: response.ToolCalls,
+			}})
 		}
 	}
 	if onItem != nil {

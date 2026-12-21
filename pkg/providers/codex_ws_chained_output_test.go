@@ -24,16 +24,21 @@ func TestCodexWSChainedAssistantOutput(t *testing.T) {
 		{"next user message only", false, false, "resp_1", []string{"message:user"}},
 		{"rewritten output replays full history", true, true, "prewarm", []string{"message:user", "message:assistant", "function_call:", "function_call_output:"}},
 	} {
-		t.Run(tt.name, func(t *testing.T) { checkCodexWSChainedAssistantOutput(t, tt.tool, tt.rewrite, tt.previous, tt.want) })
+		t.Run(tt.name, func(t *testing.T) {
+			checkCodexWSChainedAssistantOutput(t, tt.tool, tt.rewrite, tt.previous, tt.want)
+		})
 	}
 }
 
 func checkCodexWSChainedAssistantOutput(t *testing.T, tool, rewrite bool, previous string, want []string) {
 	t.Helper()
 	type wire struct {
-		Generate *bool
+		Generate *bool  `json:"generate"`
 		Previous string `json:"previous_response_id"`
-		Input    []struct{ Type, Role string }
+		Input    []struct {
+			Type string `json:"type"`
+			Role string `json:"role"`
+		} `json:"input"`
 	}
 	reqs := make(chan wire, 4)
 	upgrader := websocket.Upgrader{}
@@ -53,15 +58,23 @@ func checkCodexWSChainedAssistantOutput(t *testing.T, tool, rewrite bool, previo
 				return
 			}
 			if req.Generate != nil && !*req.Generate {
-				if c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"prewarm"}}`)) != nil {
+				if c.WriteMessage(
+					websocket.TextMessage,
+					[]byte(`{"type":"response.completed","response":{"id":"prewarm"}}`),
+				) != nil {
 					return
 				}
 				continue
 			}
 			reqs <- req
-			events := []string{`{"type":"response.output_item.done","item":{"id":"m1","type":"message","content":[{"type":"output_text","text":"probe"}]}}`}
+			events := []string{
+				`{"type":"response.output_item.done","item":{"id":"m1","type":"message","content":[{"type":"output_text","text":"probe"}]}}`,
+			}
 			if tool {
-				events = append(events, `{"type":"response.output_item.done","item":{"id":"f1","type":"function_call","call_id":"call_1","name":"probe","arguments":"{}"}}`)
+				events = append(
+					events,
+					`{"type":"response.output_item.done","item":{"id":"f1","type":"function_call","call_id":"call_1","name":"probe","arguments":"{}"}}`,
+				)
 			}
 			events = append(events, `{"type":"response.completed","response":{"id":"resp_1"}}`)
 			for _, ev := range events {
@@ -72,7 +85,13 @@ func checkCodexWSChainedAssistantOutput(t *testing.T, tool, rewrite bool, previo
 		}
 	}))
 	defer srv.Close()
-	p := &CodexWSProvider{tokenSource: func() (string, string, error) { return "synthetic", "", nil }, baseURL: "ws" + strings.TrimPrefix(srv.URL, "http"), sessions: make(map[string]*wsSessionState), done: make(chan struct{}), effortFallbacks: make(map[string]string)}
+	p := &CodexWSProvider{
+		tokenSource:     func() (string, string, error) { return "synthetic", "", nil },
+		baseURL:         "ws" + strings.TrimPrefix(srv.URL, "http"),
+		sessions:        make(map[string]*wsSessionState),
+		done:            make(chan struct{}),
+		effortFallbacks: make(map[string]string),
+	}
 	defer p.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -100,7 +119,7 @@ func checkCodexWSChainedAssistantOutput(t *testing.T, tool, rewrite bool, previo
 	}
 	<-reqs
 	got := <-reqs
-	var items []string
+	items := make([]string, 0, len(got.Input))
 	for _, item := range got.Input {
 		items = append(items, item.Type+":"+item.Role)
 	}
