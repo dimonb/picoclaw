@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -313,7 +314,9 @@ type wsSessionState struct {
 	// the count alone cannot tell, and the server would answer against a
 	// conversation we no longer have. See historyPrefixDigest.
 	sentDigest string
-	sessionID  string
+	// previousAssistant is the wire-visible output already supplied by previousResponseID.
+	previousAssistant []wsInputItem
+	sessionID         string
 	// lastUsed is stored as Unix nanoseconds for atomic access — the cleanup
 	// goroutine reads it under p.mu (not sess.mu), so plain time.Time would race.
 	lastUsedNs atomic.Int64
@@ -552,6 +555,7 @@ func (p *CodexWSProvider) connectSession(
 	sess.previousResponseID = ""
 	sess.sentMsgCount = 0
 	sess.sentDigest = ""
+	sess.previousAssistant = nil
 
 	logger.DebugCF("provider.codex_ws", "WebSocket connected, sending prewarm", map[string]any{"url": wsURL})
 	// Prewarm: send generate=false to let the server load context.
@@ -958,7 +962,20 @@ func (p *CodexWSProvider) chatStream(
 	// can even keep the same length, so verify the prefix we already sent still
 	// matches before trusting the cursor. On any mismatch, reconnect and replay
 	// the full (compressed) history.
-	if reason := codexWSReplayResetReason(sess.sentMsgCount, sess.sentDigest, convMsgs); reason != "" {
+	reason := codexWSReplayResetReason(sess.sentMsgCount, sess.sentDigest, convMsgs)
+	skipAssistant := false
+	if reason == "" && sess.previousResponseID != "" && len(sess.previousAssistant) != 0 {
+		tail := convMsgs[sess.sentMsgCount:]
+		switch {
+		case len(tail) == 0 || !matchesCodexWSAssistant(tail[0], sess.previousAssistant):
+			reason = "previous_output_changed"
+		case len(tail) == 1:
+			reason = "no_new_messages"
+		default:
+			skipAssistant = true
+		}
+	}
+	if reason != "" {
 		// Warn, not debug: every occurrence throws away the server-side prefix
 		// cache and replays the whole conversation, so this is the signal to
 		// look at when latency climbs. reason says which invariant broke and
@@ -995,12 +1012,15 @@ func (p *CodexWSProvider) chatStream(
 	effortRetries := 0
 
 	// Build the initial request with only NEW messages since the last turn.
-	newMsgs := convMsgs[sess.sentMsgCount:]
+	newMsgs := ensureToolOutputs(convMsgs[sess.sentMsgCount:])
+	if skipAssistant {
+		newMsgs = newMsgs[1:]
+	}
 	req := p.buildRequest(
 		sess,
 		instructions,
 		sess.previousResponseID,
-		buildWSInput(ensureToolOutputs(newMsgs)),
+		buildWSInput(newMsgs),
 		wsTools,
 		resolvedModel,
 		options,
@@ -1013,12 +1033,13 @@ func (p *CodexWSProvider) chatStream(
 	// On any connection error (send failure or mid-stream drop) we reconnect
 	// and replay the full history, retrying until ~30 seconds have elapsed.
 	var (
-		respID    string
-		usage     wsUsage
-		lastErr   error
-		backoff   = 2 * time.Second
-		deadline  = time.Now().Add(wsRetryTimeout)
-		firstSend = true
+		respID      string
+		usage       wsUsage
+		lastErr     error
+		outputItems []wsOutputItem
+		backoff     = 2 * time.Second
+		deadline    = time.Now().Add(wsRetryTimeout)
+		firstSend   = true
 
 		retriedLostConn bool
 	)
@@ -1077,7 +1098,11 @@ func (p *CodexWSProvider) chatStream(
 			lastErr = err
 			continue
 		}
-		respID, usage, lastErr = p.drainStream(sess, onText, onItem)
+		// Only the successful attempt belongs to the retained response chain.
+		outputItems = outputItems[:0]
+		respID, usage, lastErr = p.drainStream(sess, onText, func(item wsOutputItem) {
+			outputItems = append(outputItems, item)
+		})
 		if lastErr == nil {
 			break
 		}
@@ -1126,7 +1151,41 @@ func (p *CodexWSProvider) chatStream(
 		return wsUsage{}, fmt.Errorf("codex ws: %w", lastErr)
 	}
 	sess.previousResponseID = respID
+	sess.previousAssistant = nil
+	if respID != "" {
+		response := parseWSResponse(outputItems, usage)
+		if response.Content != "" || len(response.ToolCalls) > 0 {
+			sess.previousAssistant = buildWSInput([]Message{{
+				Role:      "assistant",
+				Content:   response.Content,
+				ToolCalls: response.ToolCalls,
+			}})
+		}
+	}
+	if onItem != nil {
+		for _, item := range outputItems {
+			onItem(item)
+		}
+	}
 	return usage, nil
+}
+
+// matchesCodexWSAssistant ignores local metadata, but checks all output sent
+// on the wire. A locally rewritten response must be replayed on a fresh chain.
+func matchesCodexWSAssistant(m Message, previous []wsInputItem) bool {
+	if m.Role != "assistant" {
+		return false
+	}
+	items := buildWSInput([]Message{m})
+	if len(items) != len(previous) {
+		return false
+	}
+	for i, item := range items {
+		if !bytes.Equal(item.raw, previous[i].raw) {
+			return false
+		}
+	}
+	return true
 }
 
 // maxCodexEffortRetries bounds the effort renegotiation so a server that keeps
