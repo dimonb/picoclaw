@@ -17,7 +17,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v5"
 	"github.com/mymmrac/telego"
+	ta "github.com/mymmrac/telego/telegoapi"
 	th "github.com/mymmrac/telego/telegohandler"
 	tu "github.com/mymmrac/telego/telegoutil"
 
@@ -51,6 +53,11 @@ var (
 )
 
 const (
+	// An inbound file is fetched up to fileDownloadAttempts times; the first
+	// pause is defaultFileRetryDelay and later ones grow.
+	fileDownloadAttempts  = 3
+	defaultFileRetryDelay = time.Second
+
 	defaultMediaGroupDelay = 500 * time.Millisecond
 	telegramCaptionLimit   = 1024
 )
@@ -75,6 +82,9 @@ type TelegramChannel struct {
 	mediaGroupMu    sync.Mutex
 	mediaGroups     map[string]*telegramMediaGroup
 	mediaGroupDelay time.Duration
+	// fileRetryDelay is the first pause between attempts to download an
+	// inbound file; zero means defaultFileRetryDelay.
+	fileRetryDelay time.Duration
 }
 
 type telegramMediaGroup struct {
@@ -1568,11 +1578,13 @@ func (c *TelegramChannel) collectTelegramMessageParts(
 	}
 	if len(msg.Photo) > 0 {
 		photo := msg.Photo[len(msg.Photo)-1]
-		photoPath := c.downloadPhoto(ctx, photo.FileID)
+		photoNumber := index + 1
+		photoPath := c.downloadFile(ctx, photo.FileID, ".jpg")
 		if photoPath != "" {
-			photoNumber := index + 1
 			parts.mediaPaths = append(parts.mediaPaths, storeMedia(photoPath, fmt.Sprintf("photo-%d.jpg", photoNumber)))
 			parts.content = append(parts.content, fmt.Sprintf("[image: photo %d]", photoNumber))
+		} else {
+			parts.content = append(parts.content, mediaNotReceived(fmt.Sprintf("photo %d", photoNumber)))
 		}
 	}
 	if msg.Voice != nil {
@@ -1583,6 +1595,8 @@ func (c *TelegramChannel) collectTelegramMessageParts(
 				storeMedia(voicePath, indexedMediaFilename("voice", ".ogg", index, total)),
 			)
 			parts.content = append(parts.content, "[voice]")
+		} else {
+			parts.content = append(parts.content, mediaNotReceived("voice message"))
 		}
 	}
 	if msg.Audio != nil {
@@ -1594,6 +1608,8 @@ func (c *TelegramChannel) collectTelegramMessageParts(
 			}
 			parts.mediaPaths = append(parts.mediaPaths, storeMedia(audioPath, filename))
 			parts.content = append(parts.content, "[audio]")
+		} else {
+			parts.content = append(parts.content, mediaNotReceived("audio"))
 		}
 	}
 	if msg.Document != nil {
@@ -1605,9 +1621,19 @@ func (c *TelegramChannel) collectTelegramMessageParts(
 			}
 			parts.mediaPaths = append(parts.mediaPaths, storeMedia(docPath, filename))
 			parts.content = append(parts.content, "[file]")
+		} else {
+			parts.content = append(parts.content, mediaNotReceived("file"))
 		}
 	}
 	return parts
+}
+
+// mediaNotReceived tells the agent that the user sent something it cannot see,
+// so it asks for it again instead of silently ignoring the message. The wording
+// avoids the [voice]/[image: …]/[audio]/[file] placeholder forms, which other
+// code matches and treats as attached media.
+func mediaNotReceived(what string) string {
+	return fmt.Sprintf("[%s not received: download from Telegram failed; ask the user to send it again]", what)
 }
 
 func indexedMediaFilename(prefix, ext string, index int, total int) string {
@@ -1745,18 +1771,6 @@ func quotedTelegramMediaRefs(
 	return refs
 }
 
-func (c *TelegramChannel) downloadPhoto(ctx context.Context, fileID string) string {
-	file, err := c.bot.GetFile(ctx, &telego.GetFileParams{FileID: fileID})
-	if err != nil {
-		logger.ErrorCF("telegram", "Failed to get photo file", map[string]any{
-			"error": err.Error(),
-		})
-		return ""
-	}
-
-	return c.downloadFileWithInfo(file, ".jpg")
-}
-
 func (c *TelegramChannel) downloadFileWithInfo(file *telego.File, ext string) string {
 	if file.FilePath == "" {
 		return ""
@@ -1772,16 +1786,51 @@ func (c *TelegramChannel) downloadFileWithInfo(file *telego.File, ext string) st
 	})
 }
 
+// downloadFile fetches an inbound file and returns its local path, or "" when
+// it could not be fetched. Transient failures (a reset connection, a timeout, a
+// 5xx or 429 from Telegram) are retried a few times with a growing pause.
 func (c *TelegramChannel) downloadFile(ctx context.Context, fileID, ext string) string {
-	file, err := c.bot.GetFile(ctx, &telego.GetFileParams{FileID: fileID})
+	delay := c.fileRetryDelay
+	if delay <= 0 {
+		delay = defaultFileRetryDelay
+	}
+	policy := backoff.NewExponentialBackOff()
+	policy.InitialInterval = delay
+	path, err := backoff.Retry(ctx, func() (string, error) {
+		file, err := c.bot.GetFile(ctx, &telego.GetFileParams{FileID: fileID})
+		if err != nil {
+			var apiErr *ta.Error
+			if errors.As(err, &apiErr) && apiErr.ErrorCode >= 400 && apiErr.ErrorCode < 500 &&
+				apiErr.ErrorCode != http.StatusTooManyRequests {
+				return "", backoff.Permanent(err)
+			}
+			return "", err
+		}
+		if file.FilePath == "" {
+			return "", backoff.Permanent(errors.New("telegram returned no file path"))
+		}
+		localPath := c.downloadFileWithInfo(file, ext)
+		if localPath == "" {
+			return "", errors.New("file download failed")
+		}
+		return localPath, nil
+	},
+		backoff.WithBackOff(policy),
+		backoff.WithMaxTries(fileDownloadAttempts),
+		backoff.WithNotify(func(err error, next time.Duration) {
+			logger.WarnCF("telegram", "File download failed, retrying", map[string]any{
+				"error": err.Error(),
+				"retry": next.String(),
+			})
+		}),
+	)
 	if err != nil {
 		logger.ErrorCF("telegram", "Failed to get file", map[string]any{
 			"error": err.Error(),
 		})
 		return ""
 	}
-
-	return c.downloadFileWithInfo(file, ext)
+	return path
 }
 
 // telegramFormat selects how outbound message content is rendered and which
