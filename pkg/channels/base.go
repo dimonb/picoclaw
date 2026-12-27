@@ -74,6 +74,11 @@ func WithGroupTrigger(gt config.GroupTriggerConfig) BaseChannelOption {
 	return func(c *BaseChannel) { c.groupTrigger = gt }
 }
 
+// WithUnaddressedGroupTyping enables typing for accepted group messages without a mention.
+func WithUnaddressedGroupTyping() BaseChannelOption {
+	return func(c *BaseChannel) { c.unaddressedGroupTyping = true }
+}
+
 // WithReasoningChannelID sets the reasoning channel ID where thoughts should be sent.
 func WithReasoningChannelID(id string) BaseChannelOption {
 	return func(c *BaseChannel) { c.reasoningChannelID = id }
@@ -87,17 +92,18 @@ type MessageLengthProvider interface {
 }
 
 type BaseChannel struct {
-	config              any
-	bus                 *bus.MessageBus
-	running             atomic.Bool
-	name                string
-	allowList           []string
-	maxMessageLength    int
-	groupTrigger        config.GroupTriggerConfig
-	mediaStore          media.MediaStore
-	placeholderRecorder PlaceholderRecorder
-	owner               Channel // the concrete channel that embeds this BaseChannel
-	reasoningChannelID  string
+	config                 any
+	bus                    *bus.MessageBus
+	running                atomic.Bool
+	name                   string
+	allowList              []string
+	maxMessageLength       int
+	groupTrigger           config.GroupTriggerConfig
+	mediaStore             media.MediaStore
+	placeholderRecorder    PlaceholderRecorder
+	owner                  Channel // the concrete channel that embeds this BaseChannel
+	reasoningChannelID     string
+	unaddressedGroupTyping bool
 }
 
 func NewBaseChannel(
@@ -356,16 +362,19 @@ func (c *BaseChannel) handleInbound(
 	// If streaming actually activates, preSend will skip the placeholder edit (streamActive map)
 	// and the typing stop will still be called. This avoids the problem of compile-time interface
 	// checks incorrectly skipping indicators when streaming may not work at runtime.
-	// Group messages that do not address the bot may well end in a silent
-	// reply (NO_REPLY), so they get no typing / reaction / placeholder up
-	// front; the answer, if any, simply appears.
-	if c.owner != nil && c.placeholderRecorder != nil && isAddressedInbound(inboundCtx) {
-		// Typing
+	// A group turn may end in NO_REPLY. Keep reactions and placeholders behind
+	// the address check, but allow opted-in channels to show transient typing.
+	addressed := isAddressedInbound(inboundCtx)
+	hasIndicators := c.owner != nil && c.placeholderRecorder != nil
+	groupTyping := c.unaddressedGroupTyping && strings.EqualFold(strings.TrimSpace(inboundCtx.ChatType), "group")
+	if hasIndicators && (addressed || groupTyping) {
 		if tc, ok := c.owner.(TypingCapable); ok {
 			if stop, err := tc.StartTyping(ctx, deliveryChatID); err == nil {
 				c.placeholderRecorder.RecordTypingStop(c.name, deliveryChatID, stop)
 			}
 		}
+	}
+	if hasIndicators && addressed {
 		// Reaction
 		if rc, ok := c.owner.(ReactionCapable); ok && msg.MessageID != "" {
 			if undo, err := rc.ReactToMessage(ctx, deliveryChatID, msg.MessageID); err == nil {

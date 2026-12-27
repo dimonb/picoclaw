@@ -142,6 +142,7 @@ func NewTelegramChannel(
 		bc.AllowFrom,
 		channels.WithMaxMessageLength(4000),
 		channels.WithGroupTrigger(bc.GroupTrigger),
+		channels.WithUnaddressedGroupTyping(),
 		channels.WithReasoningChannelID(bc.ReasoningChannelID),
 	)
 

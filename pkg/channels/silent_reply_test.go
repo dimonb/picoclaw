@@ -14,11 +14,12 @@ import (
 // silentTestChannel records what the manager does with a silent reply.
 type silentTestChannel struct {
 	mockChannel
-	mu        sync.Mutex
-	deleted   []string
-	silentFor []bus.OutboundMessage
-	typing    int
-	reactions int
+	mu           sync.Mutex
+	deleted      []string
+	silentFor    []bus.OutboundMessage
+	typing       int
+	reactions    int
+	placeholders int
 }
 
 func (c *silentTestChannel) DeleteMessage(_ context.Context, _, messageID string) error {
@@ -95,36 +96,43 @@ func TestRunWorker_SilentReplyCleansUpWithoutSending(t *testing.T) {
 	}
 }
 
-// Group messages that do not address the bot get no typing/reaction up
-// front (they may end in NO_REPLY); addressed and direct messages do.
-func TestHandleInbound_IndicatorsOnlyForAddressedMessages(t *testing.T) {
+func (c *silentTestChannel) SendPlaceholder(context.Context, string) (string, error) {
+	c.placeholders++
+	return "ph-1", nil
+}
+
+func TestHandleInbound_GroupTypingOptIn(t *testing.T) {
 	tests := []struct {
-		name      string
-		chatType  string
-		mentioned bool
-		want      int
+		name, chatType        string
+		mentioned, optIn      bool
+		wantTyping, wantOther int
 	}{
-		{"direct", "direct", false, 1},
-		{"group mentioned", "group", true, 1},
-		{"group not addressed", "group", false, 0},
-		{"channel not addressed", "channel", false, 0},
+		{"direct", "direct", false, false, 1, 1},
+		{"mentioned", "group", true, true, 1, 1},
+		{"default group", "group", false, false, 0, 0},
+		{"opted-in group", "group", false, true, 1, 0},
+		{"broadcast channel", "channel", false, true, 0, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			msgBus := bus.NewMessageBus()
 			defer msgBus.Close()
 			ch := &silentTestChannel{}
-			ch.BaseChannel = *NewBaseChannel("test", nil, msgBus, nil)
+			var opts []BaseChannelOption
+			if tt.optIn {
+				opts = append(opts, WithUnaddressedGroupTyping())
+			}
+			ch.BaseChannel = *NewBaseChannel("test", nil, msgBus, nil, opts...)
 			ch.SetOwner(ch)
 			ch.SetPlaceholderRecorder(newTestManager())
-
-			ch.HandleInboundContext(context.Background(), "chat1", "hi", nil, bus.InboundContext{
+			ch.HandleInboundContext(t.Context(), "chat1", "hi", nil, bus.InboundContext{
 				Channel: "test", ChatID: "chat1", ChatType: tt.chatType, SenderID: "u1",
 				MessageID: "m1", Mentioned: tt.mentioned,
 			})
 			<-msgBus.InboundChan()
-			if ch.typing != tt.want || ch.reactions != tt.want {
-				t.Errorf("typing=%d reactions=%d, want %d", ch.typing, ch.reactions, tt.want)
+			if ch.typing != tt.wantTyping || ch.reactions != tt.wantOther || ch.placeholders != tt.wantOther {
+				t.Errorf("typing/reactions/placeholders = %d/%d/%d, want %d/%d/%d",
+					ch.typing, ch.reactions, ch.placeholders, tt.wantTyping, tt.wantOther, tt.wantOther)
 			}
 		})
 	}
